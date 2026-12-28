@@ -1,0 +1,7 @@
+Apartment Lease Summary
+
+The apartment is a two-bedroom unit at 42 Maple Street.
+The monthly rent for the apartment is $1,850.
+The security deposit for the apartment is $1,500.
+The lease term runs from March 1 to February 28.
+Pets are allowed with written approval from the landlord.

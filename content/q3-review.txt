@@ -1,0 +1,7 @@
+Q3 Business Review
+
+The churn rate in Q3 was 2.1%.
+Monthly active users grew to 14,200.
+Support response times improved by 18%.
+The team shipped three major features during Q3.
+Next quarter we will focus on onboarding.
