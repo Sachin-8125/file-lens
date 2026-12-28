@@ -1,10 +1,17 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
+import MotionProvider from "@/components/MotionProvider";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Personal File-Finder",
+  title: "File Lens — Ask your files anything. Get receipts.",
   description:
-    "A read-only file-finder: ask a question, and the agent searches indexed sample documents and cites matching filenames with quoted evidence.",
+    "File Lens is a local, read-only personal file-finder. Ask a question, and the agent searches your indexed .txt documents and returns verbatim quotes with filenames and line numbers — or an honest no-match.",
+};
+
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  themeColor: "#101a15",
 };
 
 export default function RootLayout({
@@ -13,15 +20,10 @@ export default function RootLayout({
   return (
     <html lang="en">
       <body>
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "minmax(0, 1fr)",
-            justifyItems: "stretch",
-          }}
-        >
-          {children}
-        </div>
+        <a className="skip-link" href="#main-content">
+          Skip to content
+        </a>
+        <MotionProvider>{children}</MotionProvider>
       </body>
     </html>
   );

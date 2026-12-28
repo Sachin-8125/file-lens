@@ -1,76 +1,114 @@
 "use client";
 
-import { useMemo, useRef, useState, type FormEvent } from "react";
-import { motion, useReducedMotion } from "motion/react";
+import { useCallback, useMemo, useRef, useState } from "react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
+import type { AgentResponse, FileMeta, PreviewTarget, SearchStatus } from "./lens/types";
+import { LensField, LensMark } from "./lens/icons";
+import { formatBytes, padCount, pluralize } from "./lens/format";
+import SearchComposer from "./lens/SearchComposer";
+import EvidencePanel from "./lens/EvidencePanel";
+import UploadZone from "./lens/UploadZone";
+import DocumentPreview from "./lens/DocumentPreview";
 
-interface FileMeta {
-  id: string;
-  filename: string;
-  bytes: number;
-  preview: string;
+const EASE_OUT = [0.22, 1, 0.36, 1] as const;
+const SEARCH_MIN_VISIBLE_MS = 880;
+const ERROR_MIN_VISIBLE_MS = 320;
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, ms);
+  });
 }
 
-interface SearchMatch {
-  filename: string;
-  id: string;
-  lineNumber: number;
-  quote: string;
-  score: number;
+function errorMessageFrom(payload: unknown, fallback: string): string {
+  if (
+    payload &&
+    typeof payload === "object" &&
+    "error" in payload &&
+    typeof (payload as { error: unknown }).error === "string"
+  ) {
+    return (payload as { error: string }).error;
+  }
+  return fallback;
 }
 
-interface AgentResponse {
-  toolUsed: string | null;
-  result: { query: string; indexedFileCount: number; matches: SearchMatch[] };
+function isAgentResponse(payload: unknown): payload is AgentResponse {
+  if (!payload || typeof payload !== "object") return false;
+  const result = (payload as { result?: unknown }).result;
+  if (!result || typeof result !== "object") return false;
+  const record = result as Record<string, unknown>;
+  return (
+    typeof record.query === "string" &&
+    typeof record.indexedFileCount === "number" &&
+    Array.isArray(record.matches)
+  );
 }
 
-interface ErrorState {
-  message: string;
-  query: string;
-}
-
-type Status = "idle" | "searching" | "done" | "error";
-
-const SAMPLE_QUESTIONS = [
-  "What is the security deposit for the apartment?",
-  "Is flood damage covered by my home insurance?",
-  "How long does pesto keep in the fridge?",
-  "What was the churn rate in Q3?",
-  "How many miles is the longest training run?",
-];
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  return `${(bytes / 1024).toFixed(1)} KB`;
+function sortFiles(files: FileMeta[]): FileMeta[] {
+  return [...files].sort((a, b) => a.filename.localeCompare(b.filename));
 }
 
 export default function FileFinderClient({
   files,
   indexedFileCount,
+  totalBytes,
 }: {
   files: FileMeta[];
   indexedFileCount: number;
+  totalBytes?: number;
 }) {
-  const [query, setQuery] = useState("");
-  const [status, setStatus] = useState<Status>("idle");
-  const [result, setResult] = useState<AgentResponse | null>(null);
-  const [error, setError] = useState<ErrorState | null>(null);
-  const reducedMotion = useReducedMotion();
+  const reduce = useReducedMotion();
   const inputRef = useRef<HTMLInputElement>(null);
+  const searchingRef = useRef(false);
+  const requestRef = useRef(0);
 
-  const motionConfig = useMemo(
-    () => ({
-      initial: reducedMotion ? undefined : { opacity: 0, y: 14 },
-      animate: { opacity: 1, y: 0 },
-      transition: { duration: reducedMotion ? 0 : 0.45, ease: [0.25, 0.1, 0.25, 1] as const },
-    }),
-    [reducedMotion],
+  const [fileList, setFileList] = useState<FileMeta[]>(() => sortFiles(files));
+  const [query, setQuery] = useState("");
+  const [asked, setAsked] = useState("");
+  const [status, setStatus] = useState<SearchStatus>("idle");
+  const [result, setResult] = useState<AgentResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [token, setToken] = useState(0);
+  const [preview, setPreview] = useState<PreviewTarget | null>(null);
+
+  const bytesTotal = useMemo(
+    () => fileList.reduce((sum, file) => sum + file.bytes, 0),
+    [fileList],
   );
+  const docsCount = fileList.length > 0 ? fileList.length : indexedFileCount;
+  const docsBytes = fileList.length > 0 ? bytesTotal : (totalBytes ?? 0);
 
-  async function ask(question: string) {
-    const trimmed = question.trim();
-    if (trimmed.length === 0 || status === "searching") return;
+  const searchLiveMessage =
+    status === "searching"
+      ? `Searching ${docsCount} indexed ${pluralize(docsCount, "document")} for evidence…`
+      : status === "done" && result
+        ? result.result.matches.length === 0
+          ? "No indexed document appears to answer that question."
+          : `Found ${result.result.matches.length} ${pluralize(
+              result.result.matches.length,
+              "receipt",
+            )} across ${result.result.indexedFileCount} ${pluralize(
+              result.result.indexedFileCount,
+              "document",
+            )}.`
+        : status === "error"
+          ? `Search failed. ${error ?? "Please try again."}`
+          : "";
+
+  const ask = useCallback(async (raw: string) => {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) {
+      inputRef.current?.focus();
+      return;
+    }
+    if (searchingRef.current) return;
+
+    searchingRef.current = true;
+    const requestId = ++requestRef.current;
+    const startedAt = performance.now();
 
     setQuery(trimmed);
+    setAsked(trimmed);
     setStatus("searching");
     setError(null);
 
@@ -80,293 +118,369 @@ export default function FileFinderClient({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ query: trimmed }),
       });
-      const data = await response.json();
+
+      let payload: unknown = null;
+      try {
+        payload = await response.json();
+      } catch {
+        payload = null;
+      }
+
+      if (requestId !== requestRef.current) return;
+
       if (!response.ok) {
+        const remaining = ERROR_MIN_VISIBLE_MS - (performance.now() - startedAt);
+        if (remaining > 0) await delay(remaining);
+        if (requestId !== requestRef.current) return;
+        setError(errorMessageFrom(payload, "Search failed. Please try again."));
         setStatus("error");
-        setError({
-          message: typeof data.error === "string" ? data.error : "Search failed.",
-          query: trimmed,
-        });
         return;
       }
-      setResult(data as AgentResponse);
+
+      if (!isAgentResponse(payload)) {
+        setError("The search returned an unexpected response. Please try again.");
+        setStatus("error");
+        return;
+      }
+
+      const remaining = SEARCH_MIN_VISIBLE_MS - (performance.now() - startedAt);
+      if (remaining > 0) await delay(remaining);
+      if (requestId !== requestRef.current) return;
+
+      setResult(payload);
+      setToken((value) => value + 1);
       setStatus("done");
     } catch {
+      if (requestId !== requestRef.current) return;
+      setError("Could not reach the search endpoint. Check your connection and try again.");
       setStatus("error");
-      setError({ message: "Could not reach the search endpoint.", query: trimmed });
+    } finally {
+      if (requestId === requestRef.current) searchingRef.current = false;
     }
-  }
+  }, []);
 
-  function handleSubmit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    void ask(query);
-  }
+  const retrySearch = useCallback(() => {
+    void ask(asked.length > 0 ? asked : query);
+  }, [ask, asked, query]);
+
+  const handleSample = useCallback(
+    (question: string) => {
+      void ask(question);
+    },
+    [ask],
+  );
+
+  const refreshFiles = useCallback(async () => {
+    try {
+      const response = await fetch("/api/files", { cache: "no-store" });
+      if (!response.ok) return;
+      const payload: unknown = await response.json();
+      if (
+        payload &&
+        typeof payload === "object" &&
+        Array.isArray((payload as { files?: unknown }).files)
+      ) {
+        setFileList(sortFiles((payload as { files: FileMeta[] }).files));
+      }
+    } catch {
+      return;
+    }
+  }, []);
+
+  const handleUploaded = useCallback(
+    (meta: FileMeta) => {
+      setFileList((previous) => {
+        const exists = previous.some((file) => file.id === meta.id);
+        const next = exists
+          ? previous.map((file) => (file.id === meta.id ? meta : file))
+          : [...previous, meta];
+        return sortFiles(next);
+      });
+      void refreshFiles();
+    },
+    [refreshFiles],
+  );
+
+  const openPreview = useCallback((target: PreviewTarget) => {
+    setPreview(target);
+  }, []);
+
+  const closePreview = useCallback(() => {
+    setPreview(null);
+  }, []);
 
   return (
-    <main style={{ maxWidth: 760, margin: "0 auto", padding: "64px 24px 96px" }}>
-      <motion.header {...motionConfig}>
-        <p
-          style={{
-            fontFamily: "var(--font-mono)",
-            fontSize: 13,
-            letterSpacing: "0.08em",
-            color: "var(--accent)",
-            textTransform: "uppercase",
-          }}
-        >
-          Read-only · {indexedFileCount} documents indexed
-        </p>
-        <h1
-          style={{
-            fontFamily: "var(--font-serif)",
-            fontSize: "clamp(34px, 6vw, 52px)",
-            lineHeight: 1.1,
-            margin: "12px 0 10px",
-          }}
-        >
-          Personal file-finder
-        </h1>
-        <p style={{ color: "var(--ink-muted)", maxWidth: 540 }}>
-          Ask a question and the agent picks its <code style={{ fontFamily: "var(--font-mono)", fontSize: 14 }}>search_files</code> tool,
-          scans the indexed documents, and points you to the file that may answer it — with
-          a verbatim quote as evidence. It never claims anything the files don&apos;t say.
-        </p>
-      </motion.header>
-
-      <motion.form
-        {...motionConfig}
-        transition={{ ...motionConfig.transition, delay: 0.08 }}
-        onSubmit={handleSubmit}
-        style={{ display: "flex", gap: 10, marginTop: 28, flexWrap: "wrap" }}
-      >
-        <input
-          ref={inputRef}
-          type="text"
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
-          placeholder="e.g. What is the security deposit for the apartment?"
-          aria-label="Ask a question about your documents"
-          style={{
-            flex: "1 1 320px",
-            minWidth: 240,
-            padding: "14px 16px",
-            border: "1px solid var(--border)",
-            borderRadius: "var(--radius)",
-            background: "var(--surface)",
-            fontSize: 16,
-            color: "var(--ink)",
-            outline: "none",
-            boxShadow: "var(--shadow)",
-          }}
-        />
-        <button
-          type="submit"
-          disabled={status === "searching"}
-          style={{
-            padding: "14px 24px",
-            border: "none",
-            borderRadius: "var(--radius)",
-            background: "var(--ink)",
-            color: "#fff",
-            fontSize: 16,
-            cursor: status === "searching" ? "wait" : "pointer",
-            opacity: status === "searching" ? 0.6 : 1,
-          }}
-        >
-          {status === "searching" ? "Searching…" : "Ask"}
-        </button>
-      </motion.form>
-
-      <motion.section
-        {...motionConfig}
-        transition={{ ...motionConfig.transition, delay: 0.14 }}
-        style={{ marginTop: 14, display: "flex", gap: 8, flexWrap: "wrap" }}
-      >
-        {SAMPLE_QUESTIONS.map((question) => (
-          <button
-            key={question}
-            type="button"
-            onClick={() => void ask(question)}
-            style={{
-              padding: "8px 14px",
-              borderRadius: 999,
-              border: "1px solid var(--border)",
-              background: "var(--surface)",
-              color: "var(--ink-muted)",
-              fontSize: 13.5,
-              cursor: "pointer",
-            }}
-          >
-            {question}
-          </button>
-        ))}
-      </motion.section>
-
-      {status === "searching" && (
+    <div className="app-shell">
+      <main className="canvas" id="main-content" tabIndex={-1}>
         <motion.div
-          initial={reducedMotion ? undefined : { opacity: 0 }}
+          className="canvas-top"
+          initial={reduce ? false : { opacity: 0 }}
           animate={{ opacity: 1 }}
-          style={{
-            marginTop: 32,
-            padding: "20px 22px",
-            background: "var(--surface)",
-            border: "1px solid var(--border)",
-            borderRadius: "var(--radius)",
-            fontFamily: "var(--font-mono)",
-            fontSize: 14,
-            color: "var(--ink-muted)",
-          }}
+          transition={{ duration: reduce ? 0 : 0.4, ease: "easeOut" }}
         >
-          agent → tool: <strong style={{ color: "var(--accent)" }}>search_files</strong>
-          <span aria-hidden style={{ display: "inline-block", marginLeft: 4 }}>
-            <motion.span
-              animate={reducedMotion ? undefined : { opacity: [0.3, 1, 0.3] }}
-              transition={{ repeat: Infinity, duration: 1.1, ease: "easeInOut" }}
-            >
-              ●
-            </motion.span>
-          </span>
+          <p className="top-brand">
+            <LensMark size={22} />
+            <span>
+              File <em>Lens</em>
+            </span>
+          </p>
+          <p className="top-meta top-meta-left">
+            <span className="top-dot" aria-hidden="true" />
+            Personal file-finder <span className="meta-sep" aria-hidden="true">·</span> Reading
+            room
+          </p>
+          <p className="top-meta top-meta-right">
+            <span className="meta-long">
+              Read-only agent <span className="meta-sep" aria-hidden="true">·</span> searches
+              &amp; cites only
+            </span>
+            <span className="meta-short">Read-only agent</span>
+          </p>
         </motion.div>
-      )}
 
-      {status === "error" && error && (
+        <header className="masthead">
+          <LensField className="lens-field" />
+          <motion.div
+            className="masthead-inner"
+            initial={reduce ? false : { opacity: 0, y: 18 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: reduce ? 0 : 0.6, ease: EASE_OUT, delay: reduce ? 0 : 0.04 }}
+          >
+            <div className="masthead-head">
+              <p className="kicker">
+                <span className="kicker-rule" aria-hidden="true" />
+                The archive desk <span className="kicker-sep" aria-hidden="true">/</span> Est.
+                local
+              </p>
+              <aside className="masthead-note" aria-label="How the agent works">
+                <p>
+                  One read-only tool, <code>search_files</code>. Every answer is a verbatim quote
+                  with a filename and line number — or an honest &ldquo;not in your files.&rdquo;
+                </p>
+              </aside>
+            </div>
+
+            <h1 className="masthead-title">
+              Ask your files anything.
+              <br />
+              <em>
+                Get receipts<span className="title-dot">.</span>
+              </em>
+            </h1>
+
+            <div className="masthead-foot">
+              <p className="masthead-sub">
+                No fabricated summaries. No edits. Just the lines that answer your question, ready
+                to verify against the source.
+              </p>
+              <p className="stamp" aria-hidden="true">
+                Ask · Cite · Verify
+              </p>
+            </div>
+          </motion.div>
+        </header>
+
         <motion.div
-          initial={reducedMotion ? undefined : { opacity: 0, y: 8 }}
+          className="reveal"
+          initial={reduce ? false : { opacity: 0, y: 16 }}
           animate={{ opacity: 1, y: 0 }}
-          role="alert"
-          style={{
-            marginTop: 32,
-            padding: "18px 20px",
-            background: "#fdf2f0",
-            border: "1px solid #efcecf",
-            borderRadius: "var(--radius)",
-            color: "#8c3a33",
-          }}
+          transition={{ duration: reduce ? 0 : 0.55, ease: EASE_OUT, delay: reduce ? 0 : 0.14 }}
         >
-          {error.message}
+          <SearchComposer
+            query={query}
+            onQueryChange={setQuery}
+            status={status}
+            onSubmit={() => void ask(query)}
+            onSample={handleSample}
+            inputRef={inputRef}
+          />
         </motion.div>
-      )}
 
-      {status === "done" && result && (
-        <motion.section
-          initial={reducedMotion ? undefined : { opacity: 0, y: 16 }}
+        <motion.div
+          className="reveal"
+          initial={reduce ? false : { opacity: 0, y: 16 }}
           animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: reducedMotion ? 0 : 0.4, ease: [0.25, 0.1, 0.25, 1] }}
-          style={{ marginTop: 36 }}
+          transition={{ duration: reduce ? 0 : 0.55, ease: EASE_OUT, delay: reduce ? 0 : 0.2 }}
         >
-          <p style={{ fontFamily: "var(--font-mono)", fontSize: 13, color: "var(--ink-muted)" }}>
-            agent called <strong style={{ color: "var(--accent)" }}>{result.toolUsed}</strong> · searched{" "}
-            {result.result.indexedFileCount} files
+          <EvidencePanel
+            status={status}
+            result={result}
+            error={error}
+            token={token}
+            indexedCount={docsCount}
+            onRetry={retrySearch}
+            onOpen={openPreview}
+          />
+        </motion.div>
+
+        <p className="sr-only" role="status" aria-live="polite">
+          {searchLiveMessage}
+        </p>
+
+        <footer className="canvas-foot">
+          <p className="foot-note">
+            <span className="foot-mark" aria-hidden="true">
+              <LensMark size={18} sweep={false} />
+            </span>
+            Grounded in your files — never invented
+          </p>
+          <p className="foot-meta">
+            Local &amp; private <span aria-hidden="true">·</span> {docsCount}{" "}
+            {pluralize(docsCount, "document")} on this machine
+          </p>
+        </footer>
+      </main>
+
+      <motion.aside
+        className="rail"
+        aria-label="Upload and indexed documents"
+        initial={reduce ? false : { opacity: 0 }}
+        animate={{ opacity: 1 }}
+        transition={{ duration: reduce ? 0 : 0.5, ease: "easeOut", delay: reduce ? 0 : 0.1 }}
+      >
+        <div className="rail-brand">
+          <div className="brand-lockup">
+            <span className="brand-mark" aria-hidden="true">
+              <LensMark size={46} />
+            </span>
+            <div>
+              <p className="brand-word">
+                File <em>Lens</em>
+              </p>
+              <p className="brand-tag">Personal file-finder</p>
+            </div>
+          </div>
+          <p className="readonly-pill">
+            <span className="pill-dot" aria-hidden="true" />
+            Read-only agent · searches &amp; cites only
+          </p>
+        </div>
+
+        <div className="rail-stats" role="group" aria-label="Index at a glance">
+          <div className="stat">
+            <span className="stat-value-wrap">
+              <AnimatePresence mode="popLayout" initial={false}>
+                <motion.span
+                  key={docsCount}
+                  className="stat-value"
+                  initial={reduce ? false : { opacity: 0, y: 12 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={reduce ? { opacity: 0 } : { opacity: 0, y: -12 }}
+                  transition={{ duration: reduce ? 0 : 0.28, ease: EASE_OUT }}
+                >
+                  {padCount(docsCount)}
+                </motion.span>
+              </AnimatePresence>
+            </span>
+            <span className="stat-label">Documents indexed</span>
+          </div>
+          <span className="stat-divider" aria-hidden="true" />
+          <div className="stat">
+            <span className="stat-value-wrap">
+              <AnimatePresence mode="popLayout" initial={false}>
+                <motion.span
+                  key={formatBytes(docsBytes)}
+                  className="stat-value stat-value-size"
+                  initial={reduce ? false : { opacity: 0, y: 12 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={reduce ? { opacity: 0 } : { opacity: 0, y: -12 }}
+                  transition={{ duration: reduce ? 0 : 0.28, ease: EASE_OUT }}
+                >
+                  {formatBytes(docsBytes)}
+                </motion.span>
+              </AnimatePresence>
+            </span>
+            <span className="stat-label">Total text stored</span>
+          </div>
+        </div>
+
+        <UploadZone onUploaded={handleUploaded} />
+
+        <section className="rail-section index-section" aria-labelledby="indexed-documents-heading">
+          <div className="rail-heading-row">
+            <h2 id="indexed-documents-heading" className="rail-title">
+              Indexed documents
+            </h2>
+            <span className="rail-kicker rail-kicker-count" aria-hidden="true">
+              {padCount(docsCount)}
+            </span>
+          </div>
+          <p className="index-note">
+            Agent is read-only — it searches and cites, never edits. You choose what enters the
+            lens.
           </p>
 
-          {result.result.matches.length === 0 ? (
-            <div
-              style={{
-                marginTop: 14,
-                padding: "20px 22px",
-                background: "var(--surface)",
-                border: "1px solid var(--border)",
-                borderRadius: "var(--radius)",
-                color: "var(--ink-muted)",
-              }}
-            >
-              No indexed document appears to answer “{result.result.query}”. The agent will not
-              guess — it only reports what the files actually contain.
+          {fileList.length === 0 ? (
+            <div className="index-empty">
+              <span className="index-empty-mark" aria-hidden="true">
+                <LensMark size={30} />
+              </span>
+              <p className="index-empty-title">The lens is empty.</p>
+              <p className="index-empty-text">
+                Add a .txt file above and it will appear here, ready to search.
+              </p>
             </div>
           ) : (
-            <ul style={{ listStyle: "none", marginTop: 14, display: "grid", gap: 14 }}>
-              {result.result.matches.map((match, index) => (
-                <motion.li
-                  key={match.id}
-                  initial={reducedMotion ? undefined : { opacity: 0, y: 12 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{
-                    duration: reducedMotion ? 0 : 0.35,
-                    delay: reducedMotion ? 0 : 0.06 * index,
-                    ease: [0.25, 0.1, 0.25, 1],
-                  }}
-                  style={{
-                    padding: "18px 20px",
-                    background: "var(--surface)",
-                    border: "1px solid var(--border)",
-                    borderRadius: "var(--radius)",
-                    boxShadow: "var(--shadow)",
-                  }}
-                >
-                  <div style={{ display: "flex", alignItems: "baseline", gap: 10, flexWrap: "wrap" }}>
-                    <strong style={{ fontFamily: "var(--font-mono)", fontSize: 15 }}>
-                      {match.filename}
-                    </strong>
-                    <span style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
-                      line {match.lineNumber}
-                    </span>
-                  </div>
-                  <blockquote
-                    style={{
-                      marginTop: 10,
-                      padding: "10px 14px",
-                      borderLeft: "3px solid var(--accent)",
-                      background: "var(--surface-muted)",
-                      borderRadius: "0 8px 8px 0",
-                      fontFamily: "var(--font-serif)",
-                      fontSize: 15,
-                      color: "var(--ink)",
-                    }}
+            <ul className="doc-list">
+              <AnimatePresence initial={false}>
+                {fileList.map((file, index) => (
+                  <motion.li
+                    key={file.id}
+                    className="doc-item"
+                    layout={reduce ? false : "position"}
+                    initial={reduce ? { opacity: 0 } : { opacity: 0, y: -8 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0 }}
+                    transition={{ duration: reduce ? 0.01 : 0.26, ease: EASE_OUT }}
                   >
-                    “{match.quote}”
-                  </blockquote>
-                </motion.li>
-              ))}
+                    <button
+                      type="button"
+                      className={`doc-button${preview?.id === file.id ? " is-active" : ""}`}
+                      onClick={() =>
+                        openPreview({
+                          id: file.id,
+                          filename: file.filename,
+                          bytes: file.bytes,
+                        })
+                      }
+                      aria-haspopup="dialog"
+                    >
+                      <span className="doc-num" aria-hidden="true">
+                        {padCount(index + 1)}
+                      </span>
+                      <span className="doc-main">
+                        <span className="doc-row">
+                          <span className="doc-name">{file.filename}</span>
+                          <span className="doc-size">{formatBytes(file.bytes)}</span>
+                        </span>
+                        <span className="doc-preview">{file.preview || "No preview text"}</span>
+                      </span>
+                    </button>
+                  </motion.li>
+                ))}
+              </AnimatePresence>
             </ul>
           )}
-        </motion.section>
-      )}
+        </section>
 
-      <motion.section
-        {...motionConfig}
-        transition={{ ...motionConfig.transition, delay: 0.2 }}
-        style={{ marginTop: 64 }}
-      >
-        <h2 style={{ fontFamily: "var(--font-serif)", fontSize: 24, marginBottom: 6 }}>
-          Indexed documents
-        </h2>
-        <p style={{ color: "var(--ink-muted)", fontSize: 14, marginBottom: 16 }}>
-          The index is built from reads only — the agent has no delete, move, or write capability.
+        <p className="rail-foot">
+          <span>Local index</span>
+          <span aria-hidden="true">·</span>
+          <span>content/ folder</span>
+          <span aria-hidden="true">·</span>
+          <span>Read-only agent</span>
         </p>
-        <ul style={{ listStyle: "none", display: "grid", gap: 8 }}>
-          {files.map((file) => (
-            <li
-              key={file.id}
-              style={{
-                display: "flex",
-                alignItems: "baseline",
-                gap: 12,
-                flexWrap: "wrap",
-                padding: "12px 16px",
-                background: "var(--surface)",
-                border: "1px solid var(--border)",
-                borderRadius: "var(--radius)",
-              }}
-            >
-              <strong style={{ fontFamily: "var(--font-mono)", fontSize: 14 }}>{file.filename}</strong>
-              <span style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>{formatBytes(file.bytes)}</span>
-              <span
-                style={{
-                  fontSize: 13.5,
-                  color: "var(--ink-muted)",
-                  flex: "1 1 200px",
-                  minWidth: 0,
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                }}
-              >
-                {file.preview}
-              </span>
-            </li>
-          ))}
-        </ul>
-      </motion.section>
-    </main>
+        <p className="rail-legal">
+          Grounded in your files, never invented. Local &amp; private — documents stay on this
+          machine.
+        </p>
+      </motion.aside>
+
+      <AnimatePresence>
+        {preview ? (
+          <DocumentPreview key="document-preview" target={preview} onClose={closePreview} />
+        ) : null}
+      </AnimatePresence>
+    </div>
   );
 }
