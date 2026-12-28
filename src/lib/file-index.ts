@@ -1,3 +1,4 @@
+import type { Dirent } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 
@@ -25,7 +26,12 @@ export class ReadOnlyFileIndex {
   }
 
   static async build(contentDir: string): Promise<ReadOnlyFileIndex> {
-    const entries = await readdir(contentDir, { withFileTypes: true });
+    let entries: Dirent[] = [];
+    try {
+      entries = await readdir(contentDir, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
     const files: IndexedFile[] = [];
 
     for (const entry of entries) {

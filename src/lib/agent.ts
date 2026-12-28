@@ -62,4 +62,13 @@ export function getIndex(): Promise<ReadOnlyFileIndex> {
   return indexPromise;
 }
 
+export function invalidateIndex(): void {
+  indexPromise = null;
+}
+
+export async function refreshIndex(): Promise<ReadOnlyFileIndex> {
+  invalidateIndex();
+  return getIndex();
+}
+
 export type { IndexedFile, SearchResult };
