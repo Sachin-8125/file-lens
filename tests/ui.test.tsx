@@ -25,10 +25,14 @@ describe("FileFinderClient", () => {
   it("renders the indexed document list and search form", () => {
     render(<FileFinderClient files={files} indexedFileCount={2} />);
 
-    expect(screen.getByRole("heading", { name: "Personal file-finder" })).toBeInTheDocument();
-    expect(screen.getByText("Read-only · 2 documents indexed")).toBeInTheDocument();
-    expect(screen.getByLabelText("Ask a question about your documents")).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { level: 1, name: /Ask your files anything/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("textbox", { name: "Ask a question about your documents" }),
+    ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Ask" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add .txt files" })).toBeInTheDocument();
 
     const section = screen
       .getByRole("heading", { name: "Indexed documents" })
